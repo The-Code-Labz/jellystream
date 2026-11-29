@@ -96,16 +96,26 @@ const DEVICE_PROFILE = {
   SubtitleProfiles: [],
 };
 
+// Jellyfin 12.2 shipped a migration (DisableLegacyAuthorization) that defaults
+// `EnableLegacyAuthorization` to false on upgrade. Its AuthorizationContext only reads the old
+// `X-Emby-Authorization` header when that legacy flag is on; otherwise it reads ONLY the
+// standard `Authorization` header. Sending just `X-Emby-Authorization` (as before) means the
+// server resolves Client/Device/DeviceId/Version/Token as all-null and AuthenticateNewSession
+// throws before even checking the password — surfacing as a generic 400 "Error processing
+// request." for every login attempt, server-side, regardless of credentials. Verified live:
+// identical bad-credentials request returns 400 (crash) via X-Emby-Authorization and a clean
+// 401 (bad password) via Authorization. Fix: send one standard `Authorization` header with
+// Client/Device/DeviceId/Version and, once logged in, Token — same as current Jellyfin-web.
 function authHeaders(token?: string): Record<string, string> {
-  const headers: Record<string, string> = {
+  let auth = `MediaBrowser Client="${APP_NAME}", Device="Browser", DeviceId="${getDeviceId()}", Version="${APP_VERSION}"`;
+  if (token) {
+    auth += `, Token="${token}"`;
+  }
+  return {
     Accept: 'application/json',
     'Content-Type': 'application/json',
-    'X-Emby-Authorization': `MediaBrowser Client="${APP_NAME}", Device="Browser", DeviceId="${getDeviceId()}", Version="${APP_VERSION}"`,
+    Authorization: auth,
   };
-  if (token) {
-    headers.Authorization = `MediaBrowser Token="${token}"`;
-  }
-  return headers;
 }
 
 async function request(path: string, options: RequestInit & { token?: string } = {}): Promise<unknown> {
