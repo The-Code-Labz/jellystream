@@ -335,15 +335,22 @@ export async function getPlaybackInfo(
       MaxStreamingBitrate: maxStreamingBitrate,
       AudioStreamIndex: audioStreamIndex,
       SubtitleStreamIndex: subtitleStreamIndex,
-      // Note: MaxStaticBitrate (100Mbps, above) gates direct-play eligibility and is unaffected here.
-      // This caps the *transcode encode target* — when a transcode is forced for any reason
-      // (subtitle burn-in, HDR tonemap, codec mismatch), Jellyfin aims VideoBitrate at
-      // (this value - audio bitrate). Previously this hard-floored Auto quality at 20Mbps for
-      // EVERY title, which starved high-bitrate 4K/HDR sources (forced macroblocking/downscale)
-      // even though hardware (NVENC) transcode has no trouble keeping up in real time. Auto now
-      // only caps at MaxStaticBitrate (100Mbps) as a sane upper bound — explicit quality presets
-      // (1080p/720p/etc.) still pass their own lower ceiling as before.
-      DeviceProfile: { ...DEVICE_PROFILE, MaxStreamingBitrate: maxStreamingBitrate ?? DEVICE_PROFILE.MaxStaticBitrate },
+      // Note: MaxStaticBitrate (100Mbps, above) gates direct-play eligibility only — a
+      // high-bitrate remux can still direct-play/remux untouched, no encoder involved, no ceiling
+      // risk. This field is the *transcode encode target* instead: whenever a transcode is
+      // forced for ANY reason (subtitle burn-in, audio codec mismatch, HDR tonemap, etc.),
+      // Jellyfin aims VideoBitrate at roughly (this value - audio bitrate) and actually has to
+      // hit it in real time. We previously hard-floored Auto at 20Mbps here, then raised it to
+      // MaxStaticBitrate (100Mbps) to stop starving quality on high-bitrate forced transcodes —
+      // but that reopened the exact original 500 crash: a 10-bit source needing BOTH subtitle
+      // burn-in (alpha overlay_cuda filter) AND audio transcode at a ~99Mbps target overloads the
+      // encoder/filter chain the same way the earlier 120Mbps case did (confirmed via the
+      // VideoBitrate=99360000 + SubtitleMethod=Encode + TranscodeReasons=...SubtitleCodecNotSupported
+      // 500 in the user's HAR). 20Mbps H264 is already excellent 1080p quality (verified — this is
+      // the same ceiling the dedicated "1080p" preset already uses without complaint) and is the
+      // only value proven stable under the heaviest filter chain (subtitle burn + audio recode).
+      // Explicit quality presets (1080p/720p/etc.) still pass their own lower ceiling as before.
+      DeviceProfile: { ...DEVICE_PROFILE, MaxStreamingBitrate: maxStreamingBitrate ?? 20_000_000 },
     }),
   }) as Promise<PlaybackInfo>;
 }

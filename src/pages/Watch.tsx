@@ -165,8 +165,9 @@ export function Watch() {
       return resolveMediaUrl(source.TranscodingUrl);
     }
     // Defense-in-depth: if we ever land here with Auto quality (no explicit cap), don't send
-    // an unbounded transcode request — fall back to the same 100Mbps ceiling PlaybackInfo uses.
-    return getStreamUrl(id, user.AccessToken, source.Id, playSessionId, quality.maxStreamingBitrate ?? 100_000_000, audioIndex, subtitleIndex);
+    // an unbounded transcode request — fall back to the same safe 20Mbps ceiling PlaybackInfo
+    // now uses (see jellyfin.ts:getPlaybackInfo for why 100Mbps here reopened the 500 crash).
+    return getStreamUrl(id, user.AccessToken, source.Id, playSessionId, quality.maxStreamingBitrate ?? 20_000_000, audioIndex, subtitleIndex);
   };
 
   return (
