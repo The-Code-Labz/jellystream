@@ -139,6 +139,15 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
         // matching how native Jellyfin clients behave.
         capLevelToPlayerSize: false,
         maxBufferLength: 60,
+        // Jellyfin's HLS segments are generated on-demand by the transcoder, not served from a
+        // pre-made file — ffmpeg can genuinely take longer than hls.js's 20s default on a cold
+        // start, after a seek far ahead, or under momentary server load. Give it more runway and
+        // more retries before giving up, instead of calling a transient stall "fatal".
+        fragLoadingTimeOut: 40_000,
+        fragLoadingMaxRetry: 8,
+        manifestLoadingTimeOut: 40_000,
+        manifestLoadingMaxRetry: 6,
+        levelLoadingTimeOut: 40_000,
       });
       hls.loadSource(src);
       hls.attachMedia(video);
@@ -148,9 +157,32 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
         }
       });
       hls.on(Hls.Events.ERROR, (_evt, data) => {
-        if (data.fatal) {
-          // eslint-disable-next-line no-console
-          console.error('HLS fatal error', data.type, data.details);
+        if (!data.fatal) return;
+        // eslint-disable-next-line no-console
+        console.error('HLS fatal error', data.type, data.details);
+        // This handler previously only logged fatal errors — it never actually recovered from
+        // them, contrary to hls.js's own documented contract (API.md "Error handling"). Any
+        // transient network blip (a slow transcode segment, a dropped request) that exhausted
+        // hls.js's internal retries was treated as fatal and just killed playback dead with a
+        // frozen frame/black screen — no further loads were ever attempted. That silent-death
+        // behavior is what reports as "sometimes it just stops playing for no reason".
+        switch (data.type) {
+          case Hls.ErrorTypes.NETWORK_ERROR:
+            hls.startLoad();
+            break;
+          case Hls.ErrorTypes.MEDIA_ERROR:
+            hls.recoverMediaError();
+            break;
+          default:
+            // Unrecoverable within hls.js itself (e.g. a genuine mux/key-system failure) —
+            // tear down and build a fresh Hls instance against the same source/video rather
+            // than leaving a dead player on screen with no further attempts.
+            hls.destroy();
+            const fresh = new Hls({ capLevelToPlayerSize: false, maxBufferLength: 60 });
+            fresh.loadSource(src);
+            fresh.attachMedia(video);
+            hlsRef.current = fresh;
+            break;
         }
       });
       hlsRef.current = hls;
@@ -283,7 +315,12 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     const video = videoRef.current;
     if (!video) return;
     if (video.paused) {
-      video.play();
+      // play() returns a promise that rejects with AbortError if a pause()/new load() interrupts
+      // it before it resolves — expected browser behavior (e.g. rapid click, or a quality/track
+      // switch's reload landing mid-request), not a real failure. Swallow it so it doesn't spam
+      // the console as an uncaught rejection; a genuine playback failure still surfaces via the
+      // HLS error handler or the <video> element's own `error` event.
+      video.play().catch(() => null);
       setPlaying(true);
     } else {
       video.pause();
