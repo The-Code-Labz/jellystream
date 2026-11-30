@@ -34,6 +34,11 @@ export function Watch() {
   const [resumeTicks, setResumeTicks] = useState<number | undefined>(undefined);
   const playerRef = useRef<VideoPlayerHandle>(null);
   const prevSessionRef = useRef<{ token: string; playSessionId: string } | null>(null);
+  // How many times VideoPlayer's own in-place HLS recovery has given up and asked us to
+  // re-negotiate a whole new session (see VideoPlayer.tsx's FATAL_RETRY_CAP). Capped
+  // separately here too, so a server that's genuinely down doesn't loop PlaybackInfo calls
+  // forever — it surfaces the error state with a manual retry instead.
+  const reconnectAttemptsRef = useRef(0);
 
   const load = useCallback(async (bitrate?: number, audio?: number, subtitle?: number) => {
     if (!user || !id) return;
@@ -67,6 +72,7 @@ export function Watch() {
     // carry over to the next episode (Jellyfin will fall back to its own default if the index is
     // invalid for this item). resumeTicks DOES reset: this is a different item's own saved position.
     setResumeTicks(undefined);
+    reconnectAttemptsRef.current = 0;
     load(quality.maxStreamingBitrate, audioIndex, subtitleIndex);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, user]);
@@ -145,6 +151,22 @@ export function Watch() {
     captureResumePoint();
     setSubtitleIndex(next);
     load(quality.maxStreamingBitrate, audioIndex, next);
+  };
+
+  // VideoPlayer gives up retrying in-place (same src/PlaySessionId) once it's confirmed that
+  // session is dead — most commonly Jellyfin's own ffmpeg idle-kill-timer having already torn
+  // the transcode job down server-side while we were still retrying its segments. The only way
+  // out is a fresh PlaybackInfo call, which mints a brand new PlaySessionId/TranscodingUrl and
+  // tells Jellyfin to spin up a new transcode job. Capped at 2 auto-reconnects so a genuinely
+  // dead/overloaded server surfaces the real error state instead of looping forever.
+  const handleFatalError = () => {
+    captureResumePoint();
+    reconnectAttemptsRef.current += 1;
+    if (reconnectAttemptsRef.current > 2) {
+      setError('Playback stalled and could not recover. The transcode job on the Jellyfin server likely died — try again, or pick a lower quality.');
+      return;
+    }
+    load(quality.maxStreamingBitrate, audioIndex, subtitleIndex);
   };
 
   const title = item ? (item.SeriesName ? `${item.SeriesName}: ${item.Name}` : item.Name) : 'This title';
@@ -274,6 +296,7 @@ export function Watch() {
               hasNextEpisode={Boolean(nextEpisode)}
               onPrevEpisode={() => prevEpisode && goToEpisode(prevEpisode.Id)}
               onNextEpisode={() => nextEpisode && goToEpisode(nextEpisode.Id)}
+              onFatalError={handleFatalError}
             />
           </div>
         )}
