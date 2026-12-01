@@ -51,6 +51,9 @@ interface VideoPlayerProps {
   hasNextEpisode?: boolean;
   onPrevEpisode?: () => void;
   onNextEpisode?: () => void;
+  // Fires once in-player HLS recovery has been retried past a sane cap against the SAME
+  // transcode session. See the comment at the ERROR handler below for why this exists.
+  onFatalError?: () => void;
 }
 
 export interface VideoPlayerHandle {
@@ -85,6 +88,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   hasNextEpisode,
   onPrevEpisode,
   onNextEpisode,
+  onFatalError,
 }, ref) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -114,6 +118,16 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   const hoveringControlsRef = useRef(false);
   const scrubbingRef = useRef(false);
   const playingRef = useRef(false);
+  // How many times we've recovered a fatal HLS error against the CURRENT transcode session
+  // (same src/PlaySessionId), reset to 0 on every real fragment that actually buffers. Without
+  // a cap, PR #10's startLoad()/recoverMediaError() retry loop runs forever against a session
+  // Jellyfin's own ffmpeg kill-timer may have already torn down server-side (confirmed in past
+  // server logs: "Transcoding kill timer... Killing transcoding") — no amount of re-requesting
+  // a dead session's segments ever succeeds, so playback just hangs indefinitely with no visible
+  // error, which is exactly the "stuck, transcoding never starts" symptom. Once the cap is hit we
+  // stop retrying in-place and hand off to onFatalError so Watch.tsx can re-run PlaybackInfo and
+  // get a genuinely new session instead of hammering the old one.
+  const fatalRetryCountRef = useRef(0);
 
   const audioStreams = streams.filter((s) => s.Type === 'Audio');
   const subtitleStreams = streams.filter((s) => s.Type === 'Subtitle');
@@ -151,10 +165,17 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       });
       hls.loadSource(src);
       hls.attachMedia(video);
+      fatalRetryCountRef.current = 0;
+      const FATAL_RETRY_CAP = 3;
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         if (startPositionTicks) {
           video.currentTime = startPositionTicks / 10_000_000;
         }
+      });
+      // A fragment that actually buffered proves this session is alive again — stop counting
+      // older failures against it.
+      hls.on(Hls.Events.FRAG_BUFFERED, () => {
+        fatalRetryCountRef.current = 0;
       });
       hls.on(Hls.Events.ERROR, (_evt, data) => {
         if (!data.fatal) return;
@@ -166,6 +187,17 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
         // hls.js's internal retries was treated as fatal and just killed playback dead with a
         // frozen frame/black screen — no further loads were ever attempted. That silent-death
         // behavior is what reports as "sometimes it just stops playing for no reason".
+        //
+        // But retrying unconditionally forever (as introduced then) is its own bug: if Jellyfin
+        // already killed this transcode job server-side, every retry just re-requests a dead
+        // session and times out again — the player looks "stuck" forever instead of either
+        // recovering or failing visibly. Cap it, then hand off to onFatalError.
+        fatalRetryCountRef.current += 1;
+        if (fatalRetryCountRef.current > FATAL_RETRY_CAP) {
+          hls.destroy();
+          onFatalError?.();
+          return;
+        }
         switch (data.type) {
           case Hls.ErrorTypes.NETWORK_ERROR:
             hls.startLoad();
