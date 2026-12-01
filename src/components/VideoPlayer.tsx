@@ -21,6 +21,26 @@ const NEXT_UP_THRESHOLD_SECONDS = 30;
 const NEXT_UP_COUNTDOWN_SECONDS = 15;
 const CONTROLS_HIDE_DELAY_MS = 3000;
 
+// Volume/mute are user preferences, not per-episode playback state — persisted so they stay
+// put across episode navigation, quality/audio/subtitle-triggered reloads (which tear down and
+// recreate the Hls instance against the same <video>), and even full page reloads. Previously
+// these were plain useState(1)/useState(false) with nothing restoring them onto the <video>
+// element after each reload, so every settings change or episode switch silently fell back to
+// 100% unmuted regardless of what the viewer had actually set.
+const VOLUME_STORAGE_KEY = 'jellystream:volume';
+const MUTED_STORAGE_KEY = 'jellystream:muted';
+
+function loadStoredVolume(): number {
+  if (typeof window === 'undefined') return 1;
+  const parsed = parseFloat(window.localStorage.getItem(VOLUME_STORAGE_KEY) ?? '');
+  return Number.isFinite(parsed) ? Math.min(Math.max(parsed, 0), 1) : 1;
+}
+
+function loadStoredMuted(): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.localStorage.getItem(MUTED_STORAGE_KEY) === 'true';
+}
+
 interface VideoPlayerProps {
   src: string;
   itemId: string;
@@ -94,10 +114,18 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   const containerRef = useRef<HTMLDivElement>(null);
   const seekBarRef = useRef<HTMLDivElement>(null);
   const [playing, setPlaying] = useState(false);
-  const [muted, setMuted] = useState(false);
+  const [muted, setMuted] = useState(loadStoredMuted);
   const [progress, setProgress] = useState(0);
   const [duration, setDuration] = useState(0);
-  const [volume, setVolume] = useState(1);
+  const [volume, setVolume] = useState(loadStoredVolume);
+  // Mirrors volume/muted without retriggering the [src] HLS-setup effect below — that effect
+  // must re-apply the persisted volume to the freshly (re)created <video>/Hls pairing on every
+  // episode switch or settings-triggered reload, but it should NOT rerun just because the
+  // viewer nudged the volume slider mid-playback.
+  const volumeRef = useRef(volume);
+  const mutedRef = useRef(muted);
+  volumeRef.current = volume;
+  mutedRef.current = muted;
   const [fullscreen, setFullscreen] = useState(false);
   // CSS-based fullscreen fallback for browsers with no Fullscreen API on arbitrary elements
   // (iOS Safari). Using this instead of video.webkitEnterFullscreen() keeps our entire custom
@@ -105,6 +133,10 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   // hands off to Apple's own player chrome and makes all of that completely inaccessible.
   const [pseudoFullscreen, setPseudoFullscreen] = useState(false);
   const [showEpisodeList, setShowEpisodeList] = useState(false);
+  // For long-running series the episode list can be hundreds of entries — it previously always
+  // opened scrolled to the top (season 1, episode 1), forcing a manual scroll to find whatever
+  // episode is actually playing. Scrolled into view on open instead.
+  const currentEpisodeItemRef = useRef<HTMLLIElement>(null);
   const [scrubbing, setScrubbing] = useState(false);
   const [previewTime, setPreviewTime] = useState<number | null>(null);
   const [previewRatio, setPreviewRatio] = useState(0);
@@ -139,9 +171,28 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     openEpisodeList: () => setShowEpisodeList(true),
   }));
 
+  // Jump the drawer's scroll position to the episode actually playing as soon as it opens,
+  // instead of always landing on the top of the list (season 1, episode 1). Deferred a tick
+  // since the drawer (and therefore the <li> ref) only mounts once showEpisodeList flips true.
+  useEffect(() => {
+    if (!showEpisodeList) return;
+    const raf = requestAnimationFrame(() => {
+      currentEpisodeItemRef.current?.scrollIntoView({ block: 'center', behavior: 'auto' });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [showEpisodeList, currentEpisodeId]);
+
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !src) return;
+
+    // Re-apply the persisted volume/mute to this (re)created <video>/Hls pairing — this effect
+    // reruns on every episode switch and every quality/audio/subtitle change, each of which
+    // tears down and rebuilds the Hls instance against the same element. Without this, those
+    // reloads were the moment volume/mute silently fell back to whatever the bare `<video>`
+    // element defaults to.
+    video.volume = volumeRef.current;
+    video.muted = mutedRef.current;
 
     if (Hls.isSupported()) {
       const hls = new Hls({
@@ -365,6 +416,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     if (!video) return;
     video.muted = !video.muted;
     setMuted(video.muted);
+    window.localStorage.setItem(MUTED_STORAGE_KEY, String(video.muted));
   };
 
   const fullscreenActive = fullscreen || pseudoFullscreen;
@@ -521,9 +573,11 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     const next = Math.min(Math.max(video.volume + delta, 0), 1);
     video.volume = next;
     setVolume(next);
+    window.localStorage.setItem(VOLUME_STORAGE_KEY, String(next));
     if (next > 0 && video.muted) {
       video.muted = false;
       setMuted(false);
+      window.localStorage.setItem(MUTED_STORAGE_KEY, 'false');
     }
   };
 
@@ -841,9 +895,19 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
               value={muted ? 0 : volume}
               onChange={(e) => {
                 const v = parseFloat(e.target.value);
-                if (videoRef.current) videoRef.current.volume = v;
+                if (videoRef.current) {
+                  videoRef.current.volume = v;
+                  // Previously only the `muted` React state was cleared here — the <video>
+                  // element's own `.muted` DOM property was left untouched, so dragging the
+                  // slider up from a muted state updated the UI but not the actual audio.
+                  if (v > 0) videoRef.current.muted = false;
+                }
                 setVolume(v);
-                if (v > 0) setMuted(false);
+                window.localStorage.setItem(VOLUME_STORAGE_KEY, String(v));
+                if (v > 0) {
+                  setMuted(false);
+                  window.localStorage.setItem(MUTED_STORAGE_KEY, 'false');
+                }
               }}
               aria-label="Volume"
               // Hidden below sm: on touch devices volume is controlled by hardware buttons,
@@ -957,7 +1021,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
             </div>
             <ul className="space-y-2">
               {episodes.map((ep) => (
-                <li key={ep.Id}>
+                <li key={ep.Id} ref={ep.Id === currentEpisodeId ? currentEpisodeItemRef : undefined}>
                   <button
                     onClick={() => {
                       setShowEpisodeList(false);
